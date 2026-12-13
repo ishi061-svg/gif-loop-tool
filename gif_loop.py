@@ -1,6 +1,8 @@
 # GIF ループツール
 # ステップ1：画面なしで、動画の一部分を「行って戻る」往復ループの GIF にする
 # ステップ4：おかしな数字を、理由を書いたエラーにする。画面で再生する絵を ffmpeg でまとめて取り出す
+# ステップ34：10ビット色の動画でも絵を取り出せるよう、1色1バイト（rgb24）で出させる
+# ステップ35：動画を画面で再生するための部品（絵を次々に出す ffmpeg）。音は audio_player.py（ステップ36）
 # ステップ8：シークバー用に、動画の好きな位置の絵を1枚取り出す
 # ステップ9：動画の一部分だけを切り抜いて GIF にできるようにする（スマホの縦向き動画にも対応）
 # ステップ10：Discord・X などのファイルサイズの上限に収まるまで、横幅 → fps の順に下げて作り直す
@@ -460,8 +462,43 @@ def video_frame(video_path, seconds, max_width, max_height, upscale=False):
          "-ss", f"{max(0.0, seconds - SEEK_MARGIN):.6f}",
          "-i", str(video_path), "-an", "-frames:v", "1",
          "-vf", fit_filter(max_width, max_height, upscale),
+         # 10ビット色の動画（スマホの 4K に多い）は、そのままだと1色2バイトの PPM になり読めない。
+         # 1色1バイト（rgb24）で出させる（ステップ34）
+         "-pix_fmt", "rgb24",
          "-f", "image2pipe", "-vcodec", "ppm", "-"])
     return frames[0] if frames else None
+
+
+# ---- 動画の再生（ステップ35） ----
+
+PLAY_FPS_MAX = 30  # 画面で再生するときの、1秒あたりの絵の数の上限（4K・60fps でも追いつけるように）
+
+
+def start_play_video(video_path, seconds, max_width, max_height, fps):
+    """seconds 秒の位置から、枠に収まる大きさの絵を fps 枚/秒で次々に出す ffmpeg を動かして返す
+    絵は PPM で stdout に流れてくる（read_ppm で1枚ずつ読む）。-hwaccel auto：使えればグラフィックの部品で読む（速い）"""
+    command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-hwaccel", "auto",
+               "-ss", f"{max(0.0, seconds):.6f}", "-i", str(video_path), "-an",
+               "-vf", f"fps={fps},{fit_filter(max_width, max_height, upscale=True)}",
+               "-pix_fmt", "rgb24", "-f", "image2pipe", "-vcodec", "ppm", "-"]
+    try:
+        return subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
+    except FileNotFoundError:
+        raise FfmpegMissing("ffmpeg が見つかりません。ffmpeg を入れてから、もう一度試してください")
+
+
+def read_ppm(stream):
+    """流れてくる PPM を1枚だけ読んで返す。終わり（動画の最後・止めた）なら None
+    ffmpeg の PPM の頭は「P6」「横幅 高さ」「255」の3行"""
+    header = [stream.readline() for _ in range(3)]
+    if not header[2]:
+        return None
+    width, height = (int(n) for n in header[1].split())
+    body = stream.read(width * height * 3)
+    if len(body) < width * height * 3:
+        return None
+    return b"".join(header) + body
 
 
 def preview_frames(gif_path, max_width, max_height):
@@ -471,6 +508,7 @@ def preview_frames(gif_path, max_width, max_height):
     return ppm_frames(
         ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(gif_path),
          "-vf", fit_filter(max_width, max_height),
+         "-pix_fmt", "rgb24",  # 1色1バイトで出させる（ステップ34）
          "-f", "image2pipe", "-vcodec", "ppm", "-"])
 
 

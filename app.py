@@ -24,6 +24,9 @@
 # ステップ31：再生スピードを 0.25〜4倍の間で 0.05倍きざみに動かせるスライダーを足す（スマホ版と同じ）
 # ステップ32：作っている間、進み具合のバーと「あと約○秒」を出し、［やめる］で途中で止められるようにする
 # ステップ33：見た目をスマホ版にそろえる（明るい色、①使うところ ②仕上がり ③作って保存 のカード、ボタンで選ぶ比率・貼り付け先）
+# ステップ34：10ビット色の動画（スマホ・Osmo Pocket の 4K など）でも絵が出るようにする（gif_loop.py）
+# ステップ35：［▶ 再生］ボタンとスペースキーで、今の位置から音つきで再生し、止めた位置で始点・終点を決められるようにする
+# ステップ36：音を絵と同じ瞬間に鳴らし始めてずれないようにし（audio_player.py）、音量のスライダーを付ける
 #
 # しくみ
 #   - 変換そのものは gif_loop.py（ステップ1）にまかせる
@@ -36,6 +39,7 @@
 
 import ctypes
 import math
+import queue
 import shutil
 import sys
 import tempfile
@@ -47,6 +51,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from tkinterdnd2 import DND_FILES, TkinterDnD  # ドラッグ＆ドロップを受け取るための追加の部品
 
+import audio_player
 import gif_loop
 
 # 全角の数字や記号（１．５ など）を、半角（1.5）に直すための対応表
@@ -232,6 +237,7 @@ class App:
         self.frame_rate = gif_loop.DEFAULT_FRAME_RATE  # 動画の 1秒あたりのフレーム数（ステップ12）
         self.frame_busy = False   # 絵を取り出している途中か
         self.frame_wanted = None  # 取り出し中にシークバーが動いたら、次に取り出す位置
+        self.play = None          # 再生中の情報（ステップ35）。止まっているときは None
 
         # いまのタイム：プレビューの真ん中にそろえて、すぐ下に置く（ステップ17）
         # 同じ段の左に「見えている範囲」、右に拡大・縮小のボタンを置く（ステップ26）
@@ -240,8 +246,18 @@ class App:
         time_row.pack(fill="x", pady=(8, 0))
         time_row.columnconfigure(0, weight=1, uniform="side")
         time_row.columnconfigure(2, weight=1, uniform="side")
-        self.zoom_label = tk.Label(time_row, text="", bg=BG, fg=SUB, anchor="w")
-        self.zoom_label.grid(row=0, column=0, sticky="w")
+        # 左：再生の音量（ステップ36）と、拡大しているときの「見えている範囲」
+        time_left = tk.Frame(time_row, bg=BG)
+        time_left.grid(row=0, column=0, sticky="w")
+        tk.Label(time_left, text="音量", bg=BG, fg=SUB).pack(side="left")
+        self.volume_var = tk.IntVar(value=80)  # 0〜100
+        self.volume_label = tk.Label(time_left, text="80", bg=BG, fg=SUB, width=3, anchor="e")
+        ttk.Scale(time_left, from_=0, to=100, length=90, style="Speed.Horizontal.TScale",
+                  command=self.on_volume).pack(side="left", padx=(6, 0))
+        time_left.winfo_children()[-1].set(80)
+        self.volume_label.pack(side="left")
+        self.zoom_label = tk.Label(time_left, text="", bg=BG, fg=SUB, anchor="w")
+        self.zoom_label.pack(side="left", padx=(12, 0))
         self.time_label = tk.Label(time_row, text="00:00:00:00 / 00:00:00:00", bg=BG, fg=INK,
                                    font=TIME_FONT)  # 数字の幅がそろう文字で、タイムが左右にぶれないようにする
         self.time_label.grid(row=0, column=1)
@@ -297,10 +313,15 @@ class App:
         steps = [("◀1秒", -1.0, False), ("◀0.5秒", -0.5, False), ("◀1F", -1, True),
                  ("1F▶", 1, True), ("0.5秒▶", 0.5, False), ("1秒▶", 1.0, False)]
         for text, amount, is_frame in steps:
+            if text == "1F▶":
+                # ［◀1F］と［1F▶］の間に、再生・一時停止のボタン（ステップ35。スマホ版と同じ青いボタン）
+                # 間を広めにあけて、押しまちがえにくくする（ステップ23）
+                self.play_button = flat_button(middle, "▶ 再生", self.toggle_play, kind="accent")
+                self.play_button.pack(side="left", padx=10)
+                self.nav_buttons.append(self.play_button)
             command = (lambda a=amount: self.step_frame(a)) if is_frame else (lambda a=amount: self.step_seconds(a))
             button = flat_button(middle, text, command)
-            # ［◀1F］と［1F▶］の間だけ広くあけて、押しまちがえにくくする（ステップ23）
-            button.pack(side="left", padx=(14, 2) if text == "1F▶" else 2)
+            button.pack(side="left", padx=2)
             self.nav_buttons.append(button)
         self.end_button = flat_button(middle, "終点", self.set_end_here, kind="end")
         self.end_button.pack(side="left", padx=(8, 0))
@@ -432,6 +453,7 @@ class App:
         root.bind("<Right>", lambda e: self.on_arrow_key(e, 1, False))
         root.bind("<Shift-Left>", lambda e: self.on_arrow_key(e, -1, True))
         root.bind("<Shift-Right>", lambda e: self.on_arrow_key(e, 1, True))
+        root.bind("<space>", self.on_space_key)  # スペースキーで再生・一時停止（ステップ35）
 
         # 画面のどこにドロップしても受け取れるようにする（ステップ7）
         # ドラッグ＆ドロップの部品なしで作った画面（確認用のテストなど）では、何もしない
@@ -531,6 +553,7 @@ class App:
         except (gif_loop.FfmpegMissing, gif_loop.FileProblem) as error:
             messagebox.showerror("読み込めません", str(error))
             return
+        self.stop_play(refresh=False)  # 前の動画を再生中なら止める（ステップ35）
         self.video_path = Path(path)
         self.draw_drop_hint()  # 「ここに動画をドロップ」を消す（ステップ20）
         self.duration = info["duration"]
@@ -690,6 +713,8 @@ class App:
             self.set_position(self.x_to_time(event.x))
 
     def set_position(self, seconds):
+        # 再生中にシークバーやボタンで位置を動かしたら、再生を止めてからそこへ行く（ステップ35）
+        self.stop_play(refresh=False)
         # フレームの区切りにそろえる（ステップ12）。動画の最後のフレームを超えないようにする
         seconds = min(max(gif_loop.snap_to_frame(seconds, self.frame_rate), 0.0), self.last_frame_time())
         self.position = seconds
@@ -750,8 +775,151 @@ class App:
 
     def after_resize(self):
         self.resize_job = None
-        if self.video_path:
+        if self.video_path and self.play is None:  # 再生中は、止めたときに取り出し直す（ステップ35）
             self.request_frame(self.position)
+
+    # ---- 再生（ステップ35） ----
+    # しくみ
+    #   - 絵：ffmpeg に「今の位置から、画面の大きさに縮めた絵」を次々に出させ、別のスレッドで受け取って箱（queue）に入れる
+    #   - 音：audio_player.py（ステップ36）。ffmpeg から受け取った音を Windows の waveOut で鳴らす
+    #   - 画面：最初の絵と音の準備がそろった瞬間に、音を鳴らし始めて時計も始める
+    #     時計に合わせて「今見せるべき絵」を出す。遅れた絵は飛ばして、音とずれないようにする
+
+    def on_volume(self, value):
+        """音量のスライダーを動かしたとき（ステップ36）。再生中なら、すぐ音量を変える"""
+        level = round(float(value))
+        self.volume_var.set(level)
+        self.volume_label.config(text=str(level))
+        if self.play is not None:
+            self.play["audio"].set_volume(level / 100)
+
+    def toggle_play(self):
+        if self.play is None:
+            self.start_play()
+        else:
+            self.stop_play()
+
+    def on_space_key(self, event):
+        """スペースキー：再生・一時停止。数字の欄に文字を打っている途中や、ボタンにキーボードの入力先があるときは何もしない"""
+        if isinstance(event.widget, (tk.Entry, tk.Spinbox, tk.Button)) or not self.video_path:
+            return
+        self.toggle_play()
+
+    def start_play(self):
+        if not self.video_path or self.converting:
+            return
+        start = self.position
+        if start >= self.last_frame_time() - 1e-6:  # 最後まで再生したあとは、最初から
+            start = 0.0
+        fps = min(self.frame_rate, gif_loop.PLAY_FPS_MAX)
+        try:
+            process = gif_loop.start_play_video(self.video_path, start, self.view_w, self.view_h, fps)
+        except gif_loop.FfmpegMissing as error:
+            messagebox.showerror("再生できません", str(error))
+            return
+        frames = queue.Queue(maxsize=6)  # 先に読みすぎないよう、6枚までためる
+        stopped = threading.Event()      # 止めたら立てる合図（箱がいっぱいで待っているスレッドも終われるように）
+
+        def reader():
+            while not stopped.is_set():
+                try:
+                    ppm = gif_loop.read_ppm(process.stdout)
+                except (OSError, ValueError):
+                    ppm = None
+                while not stopped.is_set():  # 最後は None を入れて「終わり」を知らせる
+                    try:
+                        frames.put(ppm, timeout=0.2)
+                        break
+                    except queue.Full:
+                        continue
+                if ppm is None:
+                    return
+
+        threading.Thread(target=reader, daemon=True).start()
+        # 音は、絵と同時に準備を始める。準備ができても、絵がそろうまで鳴らさない（ステップ36）
+        audio = audio_player.AudioPlayer(self.video_path, start, self.volume_var.get() / 100)
+        self.play = {"start": start, "fps": fps, "process": process, "frames": frames, "stopped": stopped,
+                     "audio": audio, "first": None, "asked": time.monotonic(),
+                     "t0": None, "index": -1, "job": None, "image": None}
+        self.play_button.config(text="⏸ 停止")
+        self.play["job"] = self.root.after(5, self.play_tick)
+
+    def play_tick(self):
+        """再生中、こまめに呼ばれる。時計に合わせて、見せるべき絵を出す"""
+        play = self.play
+        if play is None:
+            return
+        frames = play["frames"]
+        if play["t0"] is None:
+            # 最初の絵と、音の準備（少したまる）の両方がそろうのを待ち、そろった瞬間に時計と音を同時に始める（ステップ36）
+            # 音の準備が 3 秒たってもできないときは、待たずに始める
+            if play["first"] is None:
+                try:
+                    play["first"] = frames.get_nowait()
+                except queue.Empty:
+                    play["job"] = self.root.after(5, self.play_tick)
+                    return
+                if play["first"] is None:
+                    self.stop_play()
+                    return
+            if not play["audio"].ready.is_set() and time.monotonic() - play["asked"] < 3:
+                play["job"] = self.root.after(5, self.play_tick)
+                return
+            play["audio"].go()
+            play["t0"] = time.monotonic()
+            self.show_play_frame(play["first"], 0)
+        else:
+            due = int((time.monotonic() - play["t0"]) * play["fps"])  # 今見せるべき絵の番号
+            ppm = None
+            while play["index"] < due:  # 遅れている絵は飛ばして、いちばん新しい絵だけ見せる
+                try:
+                    got = frames.get_nowait()
+                except queue.Empty:
+                    break
+                if got is None:  # 動画の最後まで来た
+                    if ppm is not None:
+                        self.show_play_frame(ppm, play["index"])
+                    self.stop_play(at=self.duration)
+                    return
+                ppm = got
+                play["index"] += 1
+            if ppm is not None:
+                self.show_play_frame(ppm, play["index"])
+        play["job"] = self.root.after(10, self.play_tick)
+
+    def show_play_frame(self, ppm, index):
+        """再生中の絵を出し、タイムとシークバーの青い丸も進める"""
+        play = self.play
+        play["index"] = index
+        play["image"] = tk.PhotoImage(data=ppm, format="PPM")
+        self.view_image = play["image"]
+        if self.view.find_withtag("frame"):
+            self.view.itemconfig("frame", image=self.view_image)
+        else:
+            self.view.create_image(self.view_w // 2, self.view_h // 2, image=self.view_image, tags="frame")
+            self.view.tag_lower("frame")  # 切り抜き枠より下に置く
+        seconds = min(play["start"] + index / play["fps"], self.duration)
+        self.position = seconds
+        self.follow_position()
+        self.time_label.config(text=f"{self.timecode(seconds)} / {self.timecode(self.duration)}")
+        self.draw_seek()
+
+    def stop_play(self, refresh=True, at=None):
+        """再生を止める。ffmpeg と ffplay も止める
+        refresh=True：止めた位置の絵を、フレームの区切りにそろえて取り出し直す（そこで始点・終点を決められる）"""
+        play = self.play
+        if play is None:
+            return
+        self.play = None
+        play["stopped"].set()
+        if play["job"]:
+            self.root.after_cancel(play["job"])
+        if play["process"].poll() is None:
+            play["process"].kill()
+        play["audio"].stop()
+        self.play_button.config(text="▶ 再生")
+        if refresh:
+            self.set_position(self.position if at is None else at)
 
     def on_seek_resize(self, event):
         """シークバーの長さが変わったら、描き直す"""
@@ -1264,6 +1432,7 @@ class App:
         """ツールを閉じるとき：プレビュー用に作った一時フォルダを、中身ごと消す（ステップ24）
         消すのは、このツールが tempfile.mkdtemp で作ったフォルダだけ"""
         self.stop_preview()
+        self.stop_play(refresh=False)  # 再生中なら、ffmpeg と ffplay も止める（ステップ35）
         if self.cancel_event is not None:  # 作っている途中なら、ffmpeg も止める（ステップ32）
             self.cancel_event.set()
         if self.temp_dir is not None:
